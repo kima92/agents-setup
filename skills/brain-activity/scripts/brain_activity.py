@@ -39,6 +39,18 @@ ENV_KEY_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 # `aborted` are terminal too — the agent stopped, just not happily — so the
 # monitor returns them instead of hanging until the timeout.
 TERMINAL_MESSAGE_STATUSES = {"completed", "error", "aborted"}
+# Preset generation runs as a background agent; its result endpoint reports
+# running until the agent has written the preset (or given up).
+TERMINAL_GENERATION_STATUSES = {"completed", "failed"}
+DEFAULT_GENERATION_TIMEOUT_SECONDS = 600
+# How much of a conversation `generate-preset --from-activity` hands the
+# generator: enough to see the process, short enough to stay a prompt.
+TRANSCRIPT_CHAR_BUDGET = 12000
+TRANSCRIPT_ASSISTANT_CHAR_LIMIT = 1500
+PRESET_FIELDS = (
+    "name", "slug", "description", "icon", "systemPrompt", "allowedTools",
+    "pluginRefs", "requiredCommands",
+)
 DEFAULT_POLL_INTERVAL_SECONDS = 5
 DEFAULT_WAIT_TIMEOUT_SECONDS = 900
 HTTP_TIMEOUT_SECONDS = 120
@@ -220,6 +232,10 @@ def api_get(path):
 
 def api_post(path, body=None):
     return http_request("POST", get_base_url() + path, body)
+
+
+def api_put(path, body=None):
+    return http_request("PUT", get_base_url() + path, body)
 
 
 def resolve_workspace_id(explicit):
@@ -615,6 +631,140 @@ def command_presets(args):
     ])
 
 
+def fetch_preset(preset_ref):
+    """A preset by numeric id or slug (slugs resolve through the preset list)."""
+    if str(preset_ref).isdigit():
+        return api_get("/brain/presets/%s" % preset_ref)
+    matches = [p for p in api_get("/brain/presets") if p.get("slug") == preset_ref]
+    if not matches:
+        raise ConfigurationError("No preset with slug '%s'." % preset_ref)
+    return api_get("/brain/presets/%s" % matches[0]["id"])
+
+
+def pick_preset_fields(source):
+    return {key: source[key] for key in PRESET_FIELDS if source.get(key) is not None}
+
+
+def read_json_file(path):
+    handle = sys.stdin if path == "-" else open(path, encoding="utf-8")
+    try:
+        return json.load(handle)
+    finally:
+        if handle is not sys.stdin:
+            handle.close()
+
+
+def build_transcript(activity_id):
+    """A condensed transcript of a conversation, oldest first, within budget."""
+    lines = []
+    for message in api_get("/brain/activities/%d/messages" % activity_id):
+        role = message.get("role")
+        if role not in ("user", "assistant"):
+            continue
+        content = message.get("content") or ""
+        if role == "assistant":
+            content = truncate(content, TRANSCRIPT_ASSISTANT_CHAR_LIMIT)
+        lines.append("### %s\n%s" % (role.upper(), content))
+    transcript = "\n\n".join(lines)
+    if len(transcript) > TRANSCRIPT_CHAR_BUDGET:
+        transcript = "[earlier messages trimmed]\n" + transcript[-TRANSCRIPT_CHAR_BUDGET:]
+    return transcript
+
+
+def build_generation_prompt(args):
+    prompt = args.prompt or ""
+    if args.prompt_file:
+        with open(args.prompt_file, encoding="utf-8") as handle:
+            prompt = (prompt + "\n\n" + handle.read()).strip()
+    if args.from_activity:
+        prompt = (
+            "Design a reusable preset that performs, unattended, the process "
+            "this Brain conversation worked through. Generalize the specifics "
+            "(ids, names, dates) into inputs the prompt will supply; keep the "
+            "data sources, tools, skills and checks that the conversation "
+            "actually needed.\n\n%s\n\n## Conversation (activity %d)\n\n%s"
+            % (prompt, args.from_activity, build_transcript(args.from_activity))
+        )
+    if not prompt.strip():
+        raise ConfigurationError(
+            "Describe the preset with --prompt / --prompt-file, or base it on "
+            "a conversation with --from-activity."
+        )
+    return prompt
+
+
+def wait_for_generation(generation_id, timeout_seconds, poll_interval):
+    deadline = time.time() + timeout_seconds
+    path = "/brain/presets/generate-ai/%d/result" % generation_id
+    while True:
+        result = api_get(path)
+        if result.get("status") in TERMINAL_GENERATION_STATUSES:
+            return result
+        if time.time() >= deadline:
+            raise ConfigurationError(
+                "Timed out after %ds waiting for preset generation %d; it is "
+                "still running. Re-check with: generate-preset-result --id %d"
+                % (timeout_seconds, generation_id, generation_id)
+            )
+        log("Preset generation %d still running…" % generation_id)
+        time.sleep(poll_interval)
+
+
+def save_preset(draft, existing, change_description):
+    """Create a preset from a draft, or update `existing` with it."""
+    fields = pick_preset_fields(draft)
+    if existing:
+        fields.pop("slug", None)
+        if change_description:
+            fields["changeDescription"] = change_description
+        return api_put("/brain/presets/%d" % existing["id"], fields)
+    return api_post("/brain/presets", fields)
+
+
+def command_preset(args):
+    preset = fetch_preset(args.id)
+    emit(preset if args.full else pick_preset_fields(preset) | {"id": preset.get("id")})
+
+
+def command_generate_preset(args):
+    workspace_id = resolve_workspace_id(args.workspace_id)
+    existing = fetch_preset(args.from_preset) if args.from_preset else None
+    body = {"userPrompt": build_generation_prompt(args), "workspaceId": workspace_id}
+    if existing:
+        body["existingPreset"] = pick_preset_fields(existing)
+    started = api_post("/brain/presets/generate-ai", body)
+    generation_id = started["executionActivityId"]
+    log("Preset generation %d started." % generation_id)
+    if args.no_wait:
+        emit({"generationId": generation_id, "status": "running"})
+        return
+    result = wait_for_generation(generation_id, args.timeout, args.poll_interval)
+    output = {"generationId": generation_id, **result}
+    if result.get("status") == "completed" and args.save:
+        output["saved"] = save_preset(result["preset"], existing, args.change_description)
+    emit(output)
+
+
+def command_generate_preset_result(args):
+    emit(api_get("/brain/presets/generate-ai/%d/result" % args.id))
+
+
+def command_create_preset(args):
+    draft = read_json_file(args.file)
+    draft = draft.get("preset", draft)  # accept generate-preset output as-is
+    for key in ("name", "slug", "description", "icon"):
+        if getattr(args, key):
+            draft[key] = getattr(args, key)
+    emit(save_preset(draft, None, None))
+
+
+def command_update_preset(args):
+    existing = fetch_preset(args.id)
+    patch = read_json_file(args.file)
+    patch = patch.get("preset", patch)
+    emit(save_preset(patch, existing, args.change_description))
+
+
 def command_artifact(args):
     if args.export:
         body = {"format": args.export}
@@ -781,6 +931,65 @@ def build_parser():
     )
     add_full_flag(presets_parser, "Print full preset objects")
     presets_parser.set_defaults(handler=command_presets)
+    preset_parser = subparsers.add_parser(
+        "preset", help="One preset's full configuration (by id or slug)"
+    )
+    preset_parser.add_argument("--id", required=True, help="Preset id or slug")
+    add_full_flag(preset_parser, "Print the raw preset record")
+    preset_parser.set_defaults(handler=command_preset)
+    generate_parser = subparsers.add_parser(
+        "generate-preset",
+        help="Draft a preset with Chikabase's AI preset generator (optionally "
+             "from a conversation, or refining an existing preset); --save stores it",
+    )
+    generate_parser.add_argument("--prompt", help="What the preset should do")
+    generate_parser.add_argument("--prompt-file", help="Read the description from a file")
+    generate_parser.add_argument(
+        "--from-activity", type=int,
+        help="Base the preset on this Brain conversation's process",
+    )
+    generate_parser.add_argument(
+        "--from-preset",
+        help="Refine this preset (id or slug); with --save it is updated in place",
+    )
+    generate_parser.add_argument(
+        "--save", action="store_true",
+        help="Store the result (create, or update the --from-preset preset)",
+    )
+    generate_parser.add_argument(
+        "--change-description", help="Version note when --save updates a preset"
+    )
+    generate_parser.add_argument(
+        "--no-wait", action="store_true",
+        help="Return the generation id without waiting",
+    )
+    add_workspace_flag(generate_parser)
+    add_wait_flags(generate_parser)
+    generate_parser.set_defaults(
+        handler=command_generate_preset, timeout=DEFAULT_GENERATION_TIMEOUT_SECONDS
+    )
+    generation_result_parser = subparsers.add_parser(
+        "generate-preset-result", help="Check a preset generation by id"
+    )
+    generation_result_parser.add_argument("--id", type=int, required=True)
+    generation_result_parser.set_defaults(handler=command_generate_preset_result)
+    create_preset_parser = subparsers.add_parser(
+        "create-preset",
+        help="Create a preset from a JSON draft (generate-preset output works as-is)",
+    )
+    create_preset_parser.add_argument("--file", required=True, help="Draft JSON ('-' = stdin)")
+    create_preset_parser.add_argument("--name", help="Override the draft's name")
+    create_preset_parser.add_argument("--slug", help="Override the draft's slug")
+    create_preset_parser.add_argument("--description", help="Override the description")
+    create_preset_parser.add_argument("--icon", help="Override the icon")
+    create_preset_parser.set_defaults(handler=command_create_preset)
+    update_preset_parser = subparsers.add_parser(
+        "update-preset", help="Update a preset from a JSON patch (a new version)"
+    )
+    update_preset_parser.add_argument("--id", required=True, help="Preset id or slug")
+    update_preset_parser.add_argument("--file", required=True, help="Patch JSON ('-' = stdin)")
+    update_preset_parser.add_argument("--change-description", help="Version note")
+    update_preset_parser.set_defaults(handler=command_update_preset)
     artifact_parser = subparsers.add_parser(
         "artifact", help="Fetch an artifact by id"
     )

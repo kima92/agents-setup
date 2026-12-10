@@ -1,6 +1,6 @@
 ---
 name: brain-activity
-description: Drive Chika Brain conversations (activities) through the Chikabase REST API from an agent session. Use whenever the user wants to talk to the Brain agent programmatically — "start a Brain session and ask it to …", "open a new Brain conversation about withdrawals", "send this to the Brain agent and wait for its answer", "run a Brain preset against …" — or to pull an existing conversation back by id — "show me the messages in Brain activity 42", "get the assistant's last reply in conversation 42", "fetch artifact 591", "what artifacts did activity 42 produce", "list the Brain conversations in this workspace", "which tools did Brain call to answer that", "where did Brain get that info". The headline `chat` command creates (or continues) an activity, sends a message, and MONITORS the agent — polling until the assistant reply stops streaming while logging each status change and the files/searches/APIs it touches — then prints the reply plus any generated artifacts. Also lists presets and fetches conversations, messages (optionally with the agent's execution logs — every tool call, input, and result — to audit where an answer came from), artifacts, resources, and pinned artifacts by id. Trigger on any mention of Brain conversations/activities/sessions, sending a message to the Brain agent, monitoring a Brain run, or retrieving Brain messages/artifacts by id.
+description: "Drive Chika Brain conversations (activities) and presets through the Chikabase REST API. Use whenever the user wants to talk to the Brain agent programmatically — start or continue a Brain conversation, send it a message and wait for the reply, run a preset against a question — or read one back by id: its messages, the agent's tool-call logs (where did that answer come from), artifacts, resources, or the workspace's conversation list. Also reads, creates and edits presets, including AI-generating a preset from a description or from a finished conversation (make a preset out of what we just did). The headline `chat` command creates or continues an activity, sends a message, monitors the agent until it finishes, and prints the reply plus generated artifacts. Trigger on any mention of Brain conversations, activities or sessions, monitoring a Brain run, Brain messages or artifacts by id, or creating, generating or editing a Brain preset."
 ---
 
 # Brain Activity
@@ -95,6 +95,38 @@ and cost. Use it to audit a claim: which knowledge-base pages, files, SQL, or
 web fetches the agent actually read — and which facts came from none of them.
 `--raw-logs` returns the unprocessed events instead.
 
+## Presets — read, generate, save
+
+A preset is the agent's standing setup: system prompt, allowed tools and skills
+(`pluginRefs`). The `brain-automations` skill runs presets unattended, so most
+new automations start here.
+
+```bash
+python3 $S preset --id 31                 # full configuration (id or slug)
+
+# AI-generate a draft (Chikabase's preset generator, ~1-2 min). Not saved yet.
+python3 $S generate-preset --prompt "Daily digest of failed withdrawals, posted to Slack"
+
+# Turn a finished conversation into a reusable preset.
+python3 $S generate-preset --from-activity 42 \
+  --prompt "Run it for any MPL given in the prompt; post the result to the Jira issue"
+
+# Refine an existing preset; --save updates it in place as a new version.
+python3 $S generate-preset --from-preset 31 --prompt "Also check Kibana" \
+  --save --change-description "Adds Kibana checks"
+
+# Save a reviewed draft (generate-preset output is accepted as-is), or patch one.
+python3 $S create-preset --file draft.json --slug failed-withdrawals-digest
+python3 $S update-preset --id 31 --file patch.json --change-description "Tighter prompt"
+```
+
+`generate-preset` prints `{generationId, status, preset}`; show the user the
+draft before saving it. `--from-activity` hands the generator a condensed
+transcript (user messages plus trimmed replies), so the preset keeps the sources
+and steps the conversation actually used. A long generation can be checked
+later with `generate-preset-result --id <generationId>`. Slugs are unique per
+organization; pass `--slug` when the generated one is taken.
+
 ## Command summary
 
 | Command | Description |
@@ -105,6 +137,11 @@ web fetches the agent actually read — and which facts came from none of them.
 | `activity --activity-id N [--full]` | One activity's details |
 | `list [--status] [--created-by id\|email\|name] [--search text] [--workspace-id]` | Activities in a workspace (filters combine; `--created-by` resolves a unique email/name) |
 | `presets [--full]` | Available presets (slug + name + description) |
+| `preset --id id\|slug [--full]` | One preset's configuration |
+| `generate-preset [--prompt] [--prompt-file] [--from-activity N] [--from-preset id] [--save] [--no-wait]` | AI-generate a preset draft (optionally save it) |
+| `generate-preset-result --id N` | Check a generation |
+| `create-preset --file draft.json [--name] [--slug] [--description] [--icon]` | Save a draft as a new preset |
+| `update-preset --id id\|slug --file patch.json [--change-description]` | Update a preset (new version) |
 | `artifact --id N [--meta] [--export raw\|json\|markdown]` | Fetch an artifact |
 | `resources --activity-id N` | Resources used in an activity |
 | `pinned-artifacts --activity-id N [--resolve]` | Pinned artifact ids (+ meta) |
