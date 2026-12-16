@@ -392,6 +392,44 @@ def send_message(activity_id, message, preset_slug, artifact_ids, allowed_tools,
     return api_post("/brain/activities/%d/messages" % activity_id, body)
 
 
+AUTO_PRESET_CONTEXT_TURNS = 4
+
+
+def build_recent_turns(activity_id):
+    """Last few user/assistant turns plus the preset of the latest user turn."""
+    messages = api_get("/brain/activities/%d/messages" % activity_id)
+    turns = [
+        m for m in messages
+        if m.get("role") in ("user", "assistant")
+        and (m.get("content") or "").strip()
+        and m.get("status") != "streaming"
+    ]
+    turns.sort(key=lambda m: (m.get("createdAt") or "", m.get("id") or 0))
+    current_preset = next(
+        (m.get("presetSlug") for m in reversed(turns)
+         if m.get("role") == "user" and m.get("presetSlug")),
+        None,
+    )
+    recent = [
+        {"role": m["role"], "content": m["content"]}
+        for m in turns[-AUTO_PRESET_CONTEXT_TURNS:]
+    ]
+    return recent, current_preset
+
+
+def route_preset(message, activity_id=None, current_preset=None):
+    """Ask Chikabase's Auto mode which preset should handle `message`."""
+    body = {"message": message}
+    if activity_id is not None:
+        recent, last_preset = build_recent_turns(activity_id)
+        if recent:
+            body["recentTurns"] = recent
+        current_preset = current_preset or last_preset
+    if current_preset:
+        body["currentPresetSlug"] = current_preset
+    return api_post("/brain/presets/route", body)
+
+
 def find_assistant_reply(activity_id, user_message_id):
     """The assistant reply is the newest message whose parent is our user turn.
 
@@ -459,6 +497,14 @@ def resolve_generated_artifacts(reply):
 
 def command_chat(args):
     preset_slug = args.preset
+    route = None
+    if args.auto_preset:
+        if preset_slug:
+            raise ConfigurationError("--auto-preset and --preset are exclusive")
+        route = route_preset(args.message, args.activity_id)
+        preset_slug = route.get("presetSlug")
+        log("Auto preset: %s (%s, p=%.2f)" % (
+            preset_slug, route.get("reason"), route.get("probability") or 0))
     artifact_ids = parse_id_list(args.artifact_ids, "--artifact-ids") \
         if args.artifact_ids else []
     allowed_tools = parse_csv(args.allowed_tools) if args.allowed_tools else []
@@ -482,6 +528,8 @@ def command_chat(args):
         "userMessageId": user_message_id,
         "executionActivityId": sent.get("executionActivityId"),
     }
+    if route:
+        result["autoPreset"] = route
     if args.no_wait:
         result["note"] = (
             "Not waiting. Poll with: messages --activity-id %d" % activity_id
@@ -629,6 +677,10 @@ def command_presets(args):
         }
         for preset in presets
     ])
+
+
+def command_route_preset(args):
+    emit(route_preset(args.message, args.activity_id, args.current_preset))
 
 
 def fetch_preset(preset_ref):
@@ -857,6 +909,10 @@ def build_parser():
         "--preset", help="Preset slug (see the `presets` command)"
     )
     chat_parser.add_argument(
+        "--auto-preset", action="store_true",
+        help="Let Auto mode pick the preset for this message (see route-preset)",
+    )
+    chat_parser.add_argument(
         "--artifact-ids",
         help="Comma-separated artifact ids to attach as context for this turn",
     )
@@ -1017,6 +1073,19 @@ def build_parser():
         help="Also fetch each artifact's metadata (title/type)",
     )
     pinned_parser.set_defaults(handler=command_pinned_artifacts)
+    route_parser = subparsers.add_parser(
+        "route-preset",
+        help="Auto mode: which preset should handle a message (nothing is sent)",
+    )
+    route_parser.add_argument("--message", required=True, help="Message to route")
+    route_parser.add_argument(
+        "--activity-id", type=int,
+        help="Conversation it belongs to (recent turns + current preset as context)",
+    )
+    route_parser.add_argument(
+        "--current-preset", help="Preset slug in use now (overrides the activity's)"
+    )
+    route_parser.set_defaults(handler=command_route_preset)
     auth_parser = subparsers.add_parser(
         "test-auth", help="Verify credentials and print the resolved context"
     )

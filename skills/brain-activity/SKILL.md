@@ -1,6 +1,6 @@
 ---
 name: brain-activity
-description: "Drive Chika Brain conversations (activities) and presets through the Chikabase REST API. Use whenever the user wants to talk to the Brain agent programmatically — start or continue a Brain conversation, send it a message and wait for the reply, run a preset against a question — or read one back by id: its messages, the agent's tool-call logs (where did that answer come from), artifacts, resources, or the workspace's conversation list. Also reads, creates and edits presets, including AI-generating a preset from a description or from a finished conversation (make a preset out of what we just did). The headline `chat` command creates or continues an activity, sends a message, monitors the agent until it finishes, and prints the reply plus generated artifacts. Trigger on any mention of Brain conversations, activities or sessions, monitoring a Brain run, Brain messages or artifacts by id, or creating, generating or editing a Brain preset."
+description: "Drive Chika Brain conversations (activities) and presets through the Chikabase REST API. Use whenever the user wants to talk to the Brain agent programmatically — start or continue a Brain conversation, send it a message and wait for the reply, run a preset against a question, or let Auto mode pick the best preset for a message — or read one back by id: its messages, the agent's tool-call logs (where did that answer come from), artifacts, resources, or the workspace's conversation list. Also reads, creates and edits presets, including AI-generating a preset from a description or from a finished conversation (make a preset out of what we just did). The headline `chat` command creates or continues an activity, sends a message, monitors the agent until it finishes, and prints the reply plus generated artifacts. Trigger on any mention of Brain conversations, activities or sessions, monitoring a Brain run, Brain messages or artifacts by id, or creating, generating or editing a Brain preset, or which preset fits a question."
 ---
 
 # Brain Activity
@@ -46,6 +46,10 @@ S=scripts/brain_activity.py
 python3 $S chat --preset qa-analyst --full \
   --message "What are the most common withdrawal support questions?"
 
+# Not sure which preset? Let Auto mode pick it for this message.
+python3 $S chat --auto-preset --full \
+  --message "How many withdrawals failed yesterday, and why?"
+
 # Continue an existing conversation (threads onto its latest message).
 python3 $S chat --activity-id 42 --message "Now group those by product area."
 
@@ -65,6 +69,29 @@ resource bump to stderr, returning when the reply is `completed`/`error`/
 `aborted` (timeout 900s; tune `--timeout`/`--poll-interval`) → prints JSON:
 `activityId`, `userMessageId`, `outcome`, the `assistant` message, and generated
 `artifacts`. Reply content truncates at 4000 chars unless `--full`.
+
+## Auto preset — which preset fits a message?
+
+`POST /brain/presets/route` is Chikabase's **Auto** mode (the ✨ Auto option in
+the Brain composer). It reads the message, the conversation's last few turns
+and every preset you can see, and returns the one that should handle it. It is
+routing only: nothing is sent or saved, and the message API is unchanged.
+
+```bash
+python3 $S route-preset --message "Write Playwright tests for the refund page"
+python3 $S route-preset --activity-id 42 --message "and for yesterday?"   # in context
+python3 $S chat --activity-id 42 --auto-preset --message "Now draft the Jira ticket"
+```
+
+Output: `{presetSlug, reason, probability}`. `reason` is `matched` (a preset
+clearly fits), `follow-up` (the message continues the current task, so the
+current preset is kept), `uncertain-kept-current` (nothing clearly fits; kept
+the current preset) or `best-guess` (nothing clearly fits and there was no
+current preset). With `--activity-id`, the current preset is the one on the
+conversation's latest user message. `chat --auto-preset` routes first, sends
+with the chosen slug, and adds the route as `autoPreset` to its output; it
+cannot be combined with `--preset`. A `503` means Auto mode isn't configured on
+that server (`TYPESAFE_API_KEY`); pick a preset with `--preset` instead.
 
 ## Read conversations back
 
@@ -131,7 +158,8 @@ organization; pass `--slug` when the generated one is taken.
 
 | Command | Description |
 |---------|-------------|
-| `chat --message <text>` | Create/continue a conversation, monitor the agent, print the reply |
+| `chat --message <text> [--preset slug \| --auto-preset]` | Create/continue a conversation, monitor the agent, print the reply |
+| `route-preset --message <text> [--activity-id N] [--current-preset slug]` | Auto mode: which preset should handle a message (sends nothing) |
 | `create [--title] [--preset] [--description]` | Create an empty activity, no message |
 | `messages --activity-id N [--role] [--message-id] [--logs [--raw-logs]] [--full]` | A conversation's messages; `--logs` adds each reply's agent trace |
 | `activity --activity-id N [--full]` | One activity's details |
