@@ -1,6 +1,6 @@
 ---
 name: brain-activity
-description: "Drive Chika Brain conversations (activities) and presets through the Chikabase REST API. Use whenever the user wants to talk to the Brain agent programmatically — start or continue a Brain conversation, send it a message and wait for the reply, run a preset against a question, or let Auto mode pick the best preset for a message — or read one back by id: its messages, the agent's tool-call logs (where did that answer come from), artifacts, resources, or the workspace's conversation list. Also reads, creates and edits presets, including AI-generating a preset from a description or from a finished conversation (make a preset out of what we just did). The headline `chat` command creates or continues an activity, sends a message, monitors the agent until it finishes, and prints the reply plus generated artifacts. Trigger on any mention of Brain conversations, activities or sessions, monitoring a Brain run, Brain messages or artifacts by id, or creating, generating or editing a Brain preset, or which preset fits a question."
+description: "Drive Chika Brain conversations (activities) and presets through the Chikabase REST API. Use whenever the user wants to talk to the Brain agent programmatically — start or continue a Brain conversation, send it a message and wait for the reply, run a preset against a question, or let Auto mode pick the best preset for a message — or upload local files (a CSV, a report, logs) as artifacts of a conversation and hand them to the agent, or read one back by id: its messages, the agent's tool-call logs (where did that answer come from), artifacts, resources, or the workspace's conversation list. Also reads, creates and edits presets, including AI-generating a preset from a description or from a finished conversation (make a preset out of what we just did). The headline `chat` command creates or continues an activity, sends a message, monitors the agent until it finishes, and prints the reply plus generated artifacts. Trigger on any mention of Brain conversations, activities or sessions, monitoring a Brain run, Brain messages or artifacts by id, uploading or attaching a file to a Brain conversation, or creating, generating or editing a Brain preset, or which preset fits a question."
 ---
 
 # Brain Activity
@@ -58,6 +58,10 @@ python3 $S chat --activity-id 42 --artifact-ids 588,591 \
   --allowed-tools knowledge_search,sql_query \
   --message "Cross-check the numbers against artifact 591."
 
+# Upload local files into the conversation and attach them to this message.
+python3 $S chat --activity-id 42 --upload ./findings.csv --upload ./notes.md \
+  --message "Reconcile the totals in findings.csv with your summary."
+
 # Send without monitoring; just return the ids.
 python3 $S chat --activity-id 42 --no-wait --message "Draft a summary."
 ```
@@ -68,7 +72,32 @@ unless `--no-wait`, polling the messages and logging each status change and
 resource bump to stderr, returning when the reply is `completed`/`error`/
 `aborted` (timeout 900s; tune `--timeout`/`--poll-interval`) → prints JSON:
 `activityId`, `userMessageId`, `outcome`, the `assistant` message, and generated
-`artifacts`. Reply content truncates at 4000 chars unless `--full`.
+`artifacts`. Reply content truncates at 4000 chars unless `--full`. With
+`--upload`, the files are uploaded to the activity (a new one too) before the
+message is sent, their ids join `--artifact-ids`, and the output lists them as
+`uploadedArtifacts`.
+
+## Upload files as artifacts
+
+Put a local file into a conversation so the agent (and the people reading the
+activity in Chikabase) can use it: data you pulled elsewhere, a report, a log
+excerpt.
+
+```bash
+python3 $S upload-artifact --activity-id 42 --file ./findings.csv
+python3 $S upload-artifact --activity-id 42 --file a.csv --file b.md --message-id 7
+```
+
+`POST /brain/activities/:id/artifacts/upload` (multipart, field `files`). Each
+file becomes an artifact titled after the file name, stored at
+`.artifacts/<file name>` and **pinned** to the activity, which links it to the
+conversation; uploading a file with the same name again pins the new version
+and unpins the old one. `--message-id` pins on that message's branch of the
+conversation instead of the newest one. Limits: 20 files per call, 25 MB each
+(checked before sending). Output: `{activityId, artifacts: [{id, title, type,
+filePath, activityId}], pinned, next}`. A pinned artifact is available to the
+agent, but to point a turn at it pass its id with `chat --artifact-ids`, or
+upload and send in one step with `chat --upload`.
 
 ## Auto preset — which preset fits a message?
 
@@ -158,7 +187,7 @@ organization; pass `--slug` when the generated one is taken.
 
 | Command | Description |
 |---------|-------------|
-| `chat --message <text> [--preset slug \| --auto-preset]` | Create/continue a conversation, monitor the agent, print the reply |
+| `chat --message <text> [--preset slug \| --auto-preset] [--upload PATH …]` | Create/continue a conversation, monitor the agent, print the reply |
 | `route-preset --message <text> [--activity-id N] [--current-preset slug]` | Auto mode: which preset should handle a message (sends nothing) |
 | `create [--title] [--preset] [--description]` | Create an empty activity, no message |
 | `messages --activity-id N [--role] [--message-id] [--logs [--raw-logs]] [--full]` | A conversation's messages; `--logs` adds each reply's agent trace |
@@ -170,6 +199,7 @@ organization; pass `--slug` when the generated one is taken.
 | `generate-preset-result --id N` | Check a generation |
 | `create-preset --file draft.json [--name] [--slug] [--description] [--icon]` | Save a draft as a new preset |
 | `update-preset --id id\|slug --file patch.json [--change-description]` | Update a preset (new version) |
+| `upload-artifact --activity-id N --file PATH [--file PATH …] [--message-id N]` | Upload local files as artifacts, pinned to the activity |
 | `artifact --id N [--meta] [--export raw\|json\|markdown]` | Fetch an artifact |
 | `resources --activity-id N` | Resources used in an activity |
 | `pinned-artifacts --activity-id N [--resolve]` | Pinned artifact ids (+ meta) |
@@ -183,5 +213,7 @@ JSON on stdout; progress and errors on stderr with a non-zero exit.
   `CHIKABASE_USER_EMAIL`+`CHIKABASE_USER_PASS`.
 - **no workspace id** — pass `--workspace-id` or set `CHIKABASE_WORKSPACE_ID`.
 - **API error 401** — token expired or bad login; re-run in a live session.
+- **Not a file / larger than the 25 MB upload limit** — `upload-artifact` and
+  `chat --upload` check paths and sizes before sending anything.
 - **Timed out … waiting for the assistant reply** — the agent is still running,
   not lost; re-check with `messages --activity-id N` or raise `--timeout`.

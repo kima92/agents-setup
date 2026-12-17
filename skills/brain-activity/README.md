@@ -14,6 +14,8 @@ existing conversation, its messages, and its artifacts back by id.
   the agent touches, then prints the reply and any generated artifacts.
 - **Auto preset**: `route-preset` (or `chat --auto-preset`) asks Chikabase
   which preset best fits a message, the same Auto mode as the Brain UI.
+- **Uploads files**: `upload-artifact` (or `chat --upload`) puts local files
+  into a conversation as pinned artifacts and hands them to the agent.
 - **Audits answers**: `messages --logs` attaches each reply's agent execution
   trace (tool calls, inputs, results) so you can see where a claim came from.
 

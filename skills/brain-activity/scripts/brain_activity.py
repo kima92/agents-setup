@@ -15,6 +15,7 @@ human-readable progress and errors on stderr.
 
 import argparse
 import json
+import mimetypes
 import os
 import re
 import shutil
@@ -54,6 +55,9 @@ PRESET_FIELDS = (
 DEFAULT_POLL_INTERVAL_SECONDS = 5
 DEFAULT_WAIT_TIMEOUT_SECONDS = 900
 HTTP_TIMEOUT_SECONDS = 120
+# Limits of POST /brain/activities/:id/artifacts/upload (brain-artifact.controller.ts).
+MAX_UPLOAD_FILES = 20
+MAX_UPLOAD_FILE_SIZE = 25 * 1024 * 1024
 _CACHED_TOKEN = None
 
 
@@ -238,6 +242,105 @@ def api_put(path, body=None):
     return http_request("PUT", get_base_url() + path, body)
 
 
+def validate_upload_paths(paths):
+    """Fail fast, before any request, on files the upload route would refuse."""
+    if len(paths) > MAX_UPLOAD_FILES:
+        raise ConfigurationError(
+            "At most %d files per upload (got %d)" % (MAX_UPLOAD_FILES, len(paths))
+        )
+    for path in paths:
+        if not os.path.isfile(path):
+            raise ConfigurationError("Not a file: %s" % path)
+        if os.path.getsize(path) > MAX_UPLOAD_FILE_SIZE:
+            raise ConfigurationError(
+                "%s is larger than the %d MB upload limit"
+                % (path, MAX_UPLOAD_FILE_SIZE // (1024 * 1024))
+            )
+
+
+def upload_files(url, paths):
+    """POST files as multipart/form-data (field `files`); returns the parsed body."""
+    token = get_token()
+    if shutil.which("curl"):
+        return _curl_upload(url, token, paths)
+    return _urllib_upload(url, token, paths)
+
+
+def _curl_upload(url, token, paths):
+    config_file = tempfile.NamedTemporaryFile("w", suffix=".curlcfg", delete=False)
+    try:
+        config_file.write('header = "Authorization: Bearer %s"\n' % token)
+        config_file.close()
+        command = [
+            "curl", "-sS", "-X", "POST", "-K", config_file.name,
+            "-w", "\n%{http_code}",
+            "--max-time", str(HTTP_TIMEOUT_SECONDS),
+        ]
+        for path in paths:
+            # Quote the path so `;` or `,` in a file name is not read as a
+            # curl -F option separator.
+            quoted = path.replace("\\", "\\\\").replace('"', '\\"')
+            command += ["-F", 'files=@"%s"' % quoted]
+        command.append(url)
+        completed = subprocess.run(
+            command, capture_output=True, timeout=HTTP_TIMEOUT_SECONDS + 10,
+        )
+        if completed.returncode != 0:
+            raise ApiError(
+                0, completed.stderr.decode("utf-8", "replace").strip(), url
+            )
+        raw = completed.stdout.decode("utf-8", "replace")
+        body_text, _, status_text = raw.rpartition("\n")
+        return _parse_response(int(status_text or 0), body_text, url)
+    finally:
+        os.unlink(config_file.name)
+
+
+def _urllib_upload(url, token, paths):
+    boundary = "----brain-activity-%d" % int(time.time() * 1000)
+    parts = []
+    for path in paths:
+        name = os.path.basename(path).replace('"', "%22")
+        mime = mimetypes.guess_type(path)[0] or "application/octet-stream"
+        with open(path, "rb") as handle:
+            content = handle.read()
+        parts.append(
+            (
+                "--%s\r\nContent-Disposition: form-data; name=\"files\"; "
+                "filename=\"%s\"\r\nContent-Type: %s\r\n\r\n" % (boundary, name, mime)
+            ).encode("utf-8") + content + b"\r\n"
+        )
+    payload = b"".join(parts) + ("--%s--\r\n" % boundary).encode("utf-8")
+    request = urllib.request.Request(url, data=payload, method="POST")
+    request.add_header("Authorization", "Bearer %s" % token)
+    request.add_header("Content-Type", "multipart/form-data; boundary=%s" % boundary)
+    try:
+        with urllib.request.urlopen(request, timeout=HTTP_TIMEOUT_SECONDS) as response:
+            return _parse_response(
+                response.status, response.read().decode("utf-8", "replace"), url
+            )
+    except urllib.error.HTTPError as err:
+        return _parse_response(err.code, err.read().decode("utf-8", "replace"), url)
+    except urllib.error.URLError as err:
+        raise ApiError(0, str(err.reason), url)
+
+
+def upload_artifacts(activity_id, paths, message_id=None):
+    """Upload files as artifacts of an activity.
+
+    The server stores each file under `.artifacts/<name>` and pins it to the
+    activity, unpinning an earlier upload with the same name, so a re-upload
+    replaces the previous version. `message_id` pins on that branch of the
+    conversation instead of the newest one.
+    """
+    validate_upload_paths(paths)
+    path = "/brain/activities/%d/artifacts/upload" % activity_id
+    if message_id is not None:
+        path += "?messageId=%d" % message_id
+    uploaded = upload_files(get_base_url() + path, paths)
+    return [summarize_artifact(artifact) for artifact in uploaded or []]
+
+
 def resolve_workspace_id(explicit):
     if explicit is not None:
         return explicit
@@ -359,12 +462,17 @@ def summarize_message(message, content_limit):
 
 
 def summarize_artifact(artifact):
-    return {
+    summary = {
         "id": artifact.get("id"),
         "title": artifact.get("title"),
         "type": artifact.get("type"),
         "createdAt": artifact.get("createdAt"),
     }
+    if artifact.get("filePath"):
+        summary["filePath"] = artifact["filePath"]
+    if artifact.get("brainActivityId"):
+        summary["activityId"] = int(artifact["brainActivityId"])
+    return summary
 
 
 def create_activity(workspace_id, title, description, preset_slug):
@@ -517,6 +625,14 @@ def command_chat(args):
         )
         activity_id = activity["id"]
         log("Created Brain activity %d (%s)" % (activity_id, activity.get("title")))
+    uploaded = []
+    if args.upload:
+        uploaded = upload_artifacts(activity_id, args.upload)
+        artifact_ids += [artifact["id"] for artifact in uploaded]
+        log("Uploaded %s to activity %d" % (
+            ", ".join("#%s %s" % (a["id"], a["title"]) for a in uploaded),
+            activity_id,
+        ))
     sent = send_message(
         activity_id, args.message, preset_slug, artifact_ids, allowed_tools,
         args.system_prompt,
@@ -528,6 +644,8 @@ def command_chat(args):
         "userMessageId": user_message_id,
         "executionActivityId": sent.get("executionActivityId"),
     }
+    if uploaded:
+        result["uploadedArtifacts"] = uploaded
     if route:
         result["autoPreset"] = route
     if args.no_wait:
@@ -828,6 +946,20 @@ def command_artifact(args):
     emit(api_get("/brain/artifacts/%d%s" % (args.id, suffix)))
 
 
+def command_upload_artifact(args):
+    artifacts = upload_artifacts(args.activity_id, args.file, args.message_id)
+    emit({
+        "activityId": args.activity_id,
+        "artifacts": artifacts,
+        "pinned": True,
+        "next": "Reference them in a turn with: chat --activity-id %d "
+                "--artifact-ids %s --message ..." % (
+                    args.activity_id,
+                    ",".join(str(a["id"]) for a in artifacts),
+                ),
+    })
+
+
 def command_resources(args):
     emit(api_get("/brain/activities/%d/resources" % args.activity_id))
 
@@ -915,6 +1047,11 @@ def build_parser():
     chat_parser.add_argument(
         "--artifact-ids",
         help="Comma-separated artifact ids to attach as context for this turn",
+    )
+    chat_parser.add_argument(
+        "--upload", action="append", metavar="PATH",
+        help="Upload a local file as an artifact of the activity and attach it "
+             "to this message (repeatable)",
     )
     chat_parser.add_argument(
         "--allowed-tools",
@@ -1059,6 +1196,21 @@ def build_parser():
         help="Export the artifact in this format instead of the raw record",
     )
     artifact_parser.set_defaults(handler=command_artifact)
+    upload_parser = subparsers.add_parser(
+        "upload-artifact",
+        help="Upload local files as artifacts of an activity (pinned to it)",
+    )
+    upload_parser.add_argument("--activity-id", type=int, required=True)
+    upload_parser.add_argument(
+        "--file", action="append", required=True, metavar="PATH",
+        help="File to upload (repeatable; max %d files, %d MB each)"
+             % (MAX_UPLOAD_FILES, MAX_UPLOAD_FILE_SIZE // (1024 * 1024)),
+    )
+    upload_parser.add_argument(
+        "--message-id", type=int,
+        help="Pin on the conversation branch of this message (default: newest)",
+    )
+    upload_parser.set_defaults(handler=command_upload_artifact)
     resources_parser = subparsers.add_parser(
         "resources", help="List resources (files/APIs/searches) used in an activity"
     )
